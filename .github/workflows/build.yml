@@ -1,0 +1,139 @@
+name: Turkce Altyazi APK Derle
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apk-derle
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Kaynak kodlari indir
+        uses: actions/checkout@v4
+
+      - name: Java 17 kur
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Gradle kur
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Android SDK hazirla
+        id: sdk
+        run: |
+          set -e
+
+          echo "ANDROID_HOME=$ANDROID_HOME"
+
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" \
+            -type f -name sdkmanager | head -1)
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "SDKMANAGER bulunamadi!"
+            exit 1
+          fi
+
+          echo "SDK Manager: $SDKMANAGER"
+
+          yes | "$SDKMANAGER" \
+            --sdk_root="$ANDROID_HOME" --licenses || true
+
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+      - name: APK derle
+        id: build
+        run: |
+          set -eo pipefail
+
+          # Kok dizinde zip varsa onu ac (birden fazlaysa en yuksek surum).
+          # Zip yoksa proje dogrudan depo kokunde demektir.
+          ZIP=$(find . -maxdepth 1 -type f -iname '*.zip' | sort -V | tail -1)
+
+          if [ -n "$ZIP" ]; then
+            echo "Kullanilan zip: $ZIP"
+            mkdir -p _src
+            unzip -q -o "$ZIP" -d _src
+            SETTINGS=$(find _src -type f \
+              \( -name settings.gradle -o -name settings.gradle.kts \) \
+              | sed -n 1p)
+          else
+            echo "Zip yok; proje depo kokunde derleniyor"
+            SETTINGS=$(find . -maxdepth 1 -type f \
+              \( -name settings.gradle -o -name settings.gradle.kts \) \
+              | sed -n 1p)
+          fi
+
+          if [ -z "$SETTINGS" ]; then
+            echo "settings.gradle bulunamadi!"
+            exit 1
+          fi
+
+          cd "$(dirname "$SETTINGS")"
+
+          gradle assembleDebug --stacktrace 2>&1 \
+            | tee "$GITHUB_WORKSPACE/derleme.log"
+
+          cp app/build/outputs/apk/debug/app-debug.apk \
+            "$GITHUB_WORKSPACE/turkce-altyazi.apk"
+
+      - name: APK dosyasini yukle
+        uses: actions/upload-artifact@v4
+        with:
+          name: turkce-altyazi-apk
+          path: turkce-altyazi.apk
+
+      - name: APK'yi Releases sayfasinda yayinla
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release delete derleme-hatasi --cleanup-tag --yes || true
+          gh release delete son-surum --cleanup-tag --yes || true
+          gh release create son-surum turkce-altyazi.apk \
+            --latest \
+            --title "Turkce Altyazi - son surum" \
+            --notes "Her derlemede yenilenir. APK dosyasini telefona indirip kurun."
+
+      - name: Hata gunlugunu Releases sayfasinda yayinla
+        if: failure()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          {
+            echo "SDK adimi: ${{ steps.sdk.outcome }}"
+            echo "Derleme adimi: ${{ steps.build.outcome }}"
+            echo
+            if [ -f derleme.log ]; then
+              echo "=== Onemli satirlar ==="
+              grep -n -B2 -A12 -E 'error:|FAILED|What went wrong|Caused by|Could not' derleme.log | head -n 250 || true
+              echo
+              echo "=== Son 80 satir ==="
+              tail -n 80 derleme.log
+            else
+              echo "derleme.log yok: hata derleme adimindan once olustu."
+            fi
+          } | head -c 60000 > hata.txt
+          gh release delete derleme-hatasi --cleanup-tag --yes || true
+          gh release create derleme-hatasi \
+            --prerelease \
+            --title "Derleme hatasi" \
+            --notes-file hata.txt
